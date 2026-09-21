@@ -1,10 +1,8 @@
 import { useRef, useEffect, useCallback, useState } from 'react'
 import cytoscape from 'cytoscape'
-import fcose from 'cytoscape-fcose'
+import { forceSimulation, forceLink, forceManyBody, forceCollide, forceX, forceY } from 'd3-force'
 import type { GraphVizNode, GraphVizEdge } from '../types'
 import { nodeDisplayLabel } from '../lib/label'
-
-cytoscape.use(fcose)
 
 // LayoutMode is kata cycle 57's own real addition: 'concentric' assumes exactly one real center
 // node to ring everything around, which is correct for a neighborhood view and meaningless for a
@@ -12,21 +10,29 @@ cytoscape.use(fcose)
 // Defaults to 'concentric' so every pre-existing caller is unchanged.
 export type LayoutMode = 'concentric' | 'force'
 
-// COSE_MAX_NODES is where 'force' stops using cose and switches to fcose. It is a MEASURED line
-// (kata cycle 58, cose headless on the real jobs graph): cose is O(n^2)-ish per iteration, so above
-// ~500 nodes no iteration count rescues it - n=2,601 at numIter=100 blocked for 24s, and the real
-// browser run at numIter=1000 froze the renderer past 180s.
+// COSE_MAX_NODES is where 'force' stops using cose and switches to settleForce below. It is a
+// MEASURED line (kata cycle 58, cose headless on the real jobs graph): cose is O(n^2)-ish per
+// iteration, so above ~500 nodes no iteration count rescues it - n=2,601 at numIter=100 blocked for
+// 24s, and the real browser run at numIter=1000 froze the renderer past 180s.
 //
-// The old answer above that line was a degree-ranked concentric layout: fast, but it draws nothing
-// except rings ("halos") - every node's position said only how many edges it had, never who it was
-// connected to, so a 1,500-node map showed no clusters at all. fcose (spatial-grid repulsion plus a
-// spectral initial placement) keeps the force layout's real answer - connected things sit together
-// - at a cost cose can't touch. Measured headless, synthetic clustered graph:
+// The first answer above that line was a degree-ranked concentric layout: fast, but it draws
+// nothing except rings ("halos") - a node's position said only how many edges it had, never who it
+// was connected to. The second was cytoscape-fcose, which turned out to be wrong twice over
+// (measured headless on the real 1,528-node SIMILAR_TO / 1,243-node REPLIED_TO graphs):
+//   - quality 'draft' is spectral placement only, no force pass: 99.6% of REPLIED_TO's nodes
+//     landed stacked within 10 units of another one, and tree-like threads collapsed into Y shapes.
+//   - quality 'default' fixes that but cose-base floors its iteration count at 5 x nodeCount and
+//     ignores numIter below it: 11s at 1,528 nodes, ~30s at 5,855, no matter what was passed.
 //
-//   n= 1528  m=  5000  quality 'draft'   =   0.4s     quality 'default' = 23.4s
-//   n= 6000  m= 20000  quality 'draft'   =   1.6s
+// d3-force uses a Barnes-Hut quadtree for repulsion, so it is n log n per tick, has a collision
+// force that keeps nodes from stacking, and takes an exact tick count:
 //
-// 'default' is what fcose ships with and it is NOT fast at this size - hence 'draft' explicitly.
+//   REPLIED_TO   n=1243   300 ticks =  1.7s   1.8% stacked   (fcose default: 3.5s)
+//   SIMILAR_TO   n=1528   300 ticks =  2.5s   0.0% stacked   (fcose default: 11.6s)
+//   all edges    n=5855   300 ticks = 11.9s   5.1% stacked   (fcose default: ~30s)
+//
+// Even so, 12s is too long to hold the main thread, so settleForce runs the ticks in ~12ms slices
+// per animation frame: the map is on screen immediately and visibly settles instead of freezing.
 export const COSE_MAX_NODES = 350
 
 // DENSE_NODES is where the drawing changes from "a few nodes with labelled arrows" to "a field of
@@ -84,6 +90,150 @@ function colorFor(nodeType: string): string {
 function sizeFor(degree: number): number {
   const size = 24 + Math.sqrt(degree) * 4
   return Math.min(80, Math.max(24, size))
+}
+
+// settleForce lays out a dense map with d3-force and animates it settling, ~12ms of ticks per frame.
+//
+// Component-aware, because a whole-graph map is usually many separate pieces (REPLIED_TO is ~600
+// reply threads; a long thread is a chain that curls into a ring under repulsion). One shared
+// center of gravity piles every piece on top of the others and the rings overprint - so each
+// connected component gets its own home cell instead. Components are shelf-packed largest-first
+// into rows, and every node is pulled toward ITS component's cell center, not the global origin.
+//
+// Inside a cell the start is a phyllotaxis spiral (deterministic, evenly spread, no coincident
+// points for the collision force to explode on), each node's collision radius comes from its own
+// drawn width so nothing stacks, and the view refits each frame until the person first touches the
+// canvas - after that the camera is theirs. Returns a cancel function for the effect cleanup.
+const SETTLE_SLICE_MS = 12
+
+// cellRadius is how much room a component of n nodes is given: roughly sqrt(n) of the area a
+// force layout of it occupies, plus a floor so a 2-node pair still gets its own space.
+function cellRadius(n: number): number {
+  return 8 + 14 * Math.sqrt(n)
+}
+
+function settleForce(cy: cytoscape.Core): () => void {
+  type SimNode = {
+    id: string
+    r: number
+    x: number
+    y: number
+    cx: number
+    cy: number
+    ele: cytoscape.NodeSingular
+  }
+  const eles = cy.nodes().toArray()
+  const index = new Map<string, number>()
+  eles.forEach((e, i) => index.set(e.id(), i))
+
+  // Union-find over the edges -> connected components.
+  const parent = eles.map((_, i) => i)
+  const find = (a: number): number => {
+    while (parent[a] !== a) {
+      parent[a] = parent[parent[a]]
+      a = parent[a]
+    }
+    return a
+  }
+  const edgeList = cy.edges().toArray()
+  for (const e of edgeList) {
+    const a = find(index.get(e.source().id())!)
+    const b = find(index.get(e.target().id())!)
+    if (a !== b) parent[a] = b
+  }
+  const groups = new Map<number, number[]>()
+  eles.forEach((_, i) => {
+    const root = find(i)
+    const g = groups.get(root)
+    if (g) g.push(i)
+    else groups.set(root, [i])
+  })
+  const comps = [...groups.values()].sort((a, b) => b.length - a.length)
+
+  // Shelf-pack the cells: rows of roughly square overall shape, largest components first.
+  const totalArea = comps.reduce((sum, c) => sum + (2 * cellRadius(c.length)) ** 2, 0)
+  const rowWidth = Math.sqrt(totalArea) * 1.25
+  const center = new Array<{ x: number; y: number }>(comps.length)
+  let cursorX = 0
+  let cursorY = 0
+  let rowHeight = 0
+  comps.forEach((c, k) => {
+    const side = 2 * cellRadius(c.length)
+    if (cursorX > 0 && cursorX + side > rowWidth) {
+      cursorX = 0
+      cursorY += rowHeight
+      rowHeight = 0
+    }
+    center[k] = { x: cursorX + side / 2, y: cursorY + side / 2 }
+    cursorX += side
+    rowHeight = Math.max(rowHeight, side)
+  })
+  const totalHeight = cursorY + rowHeight
+  const simNodes: SimNode[] = new Array(eles.length)
+  comps.forEach((c, k) => {
+    const cx = center[k].x - rowWidth / 2
+    const cyy = center[k].y - totalHeight / 2
+    c.forEach((nodeIdx, j) => {
+      const rad = 12 * Math.sqrt(j + 0.5)
+      const ang = j * 2.399963229728653 // golden angle
+      const ele = eles[nodeIdx]
+      simNodes[nodeIdx] = {
+        id: ele.id(),
+        r: ele.width() / 2 + 1,
+        x: cx + rad * Math.cos(ang),
+        y: cyy + rad * Math.sin(ang),
+        cx,
+        cy: cyy,
+        ele,
+      }
+    })
+  })
+  const links = edgeList.map((e) => ({ source: e.source().id(), target: e.target().id() }))
+
+  const sim = forceSimulation(simNodes)
+    .stop()
+    .force('link', forceLink(links).id((d: any) => d.id).distance(25).strength(0.6))
+    .force('charge', forceManyBody().strength(-30).theta(0.9).distanceMax(300))
+    .force('collide', forceCollide<SimNode>((d) => d.r).iterations(1))
+    .force('x', forceX<SimNode>((d) => d.cx).strength(0.08))
+    .force('y', forceY<SimNode>((d) => d.cy).strength(0.08))
+
+  let raf = 0
+  let cancelled = false
+  let autoFit = true
+  const container = cy.container()
+  const release = () => {
+    autoFit = false
+  }
+  container?.addEventListener('wheel', release, { once: true, passive: true })
+  container?.addEventListener('pointerdown', release, { once: true })
+
+  const apply = () => {
+    cy.batch(() => {
+      for (const n of simNodes) n.ele.position({ x: n.x, y: n.y })
+    })
+    if (autoFit) cy.fit(undefined, 30)
+  }
+  apply()
+
+  const step = () => {
+    if (cancelled) return
+    const t0 = performance.now()
+    do {
+      sim.tick()
+    } while (performance.now() - t0 < SETTLE_SLICE_MS && sim.alpha() > sim.alphaMin())
+    apply()
+    if (sim.alpha() > sim.alphaMin()) raf = requestAnimationFrame(step)
+  }
+  raf = requestAnimationFrame(step)
+
+  return () => {
+    cancelled = true
+    cancelAnimationFrame(raf)
+    sim.stop()
+    container?.removeEventListener('wheel', release)
+    container?.removeEventListener('pointerdown', release)
+  }
 }
 
 export default function GraphViewer({ nodes, edges, centerId, layout = 'concentric', onNodeClick }: Props) {
@@ -152,28 +302,16 @@ export default function GraphViewer({ nodes, edges, centerId, layout = 'concentr
     // multi-thousand-node force simulation is where a map view actually becomes unusable.
     //
     // Size-aware as of kata cycle 58: cose is kept only where it was measured to finish, and above
-    // COSE_MAX_NODES the map switches to fcose 'draft', which is still a real force layout (so
-    // clusters show up) but finishes in about a second instead of blocking the tab.
+    // COSE_MAX_NODES the map hands off to settleForce, a real force simulation that runs in
+    // time-sliced frames (so clusters show up and the tab never freezes).
     // Counted off `elements` rather than the prop so this stays self-contained inside the effect.
     const forceCount = elements.filter((e) => !(e.data as any).source).length
     const dense = layout === 'force' && forceCount > DENSE_NODES
     const layoutOptions =
       layout === 'force' && forceCount > COSE_MAX_NODES
-        ? ({
-            name: 'fcose',
-            // 'draft', never the default - see COSE_MAX_NODES above (0.4s vs 23s at 1,528 nodes).
-            quality: 'draft',
-            randomize: true,
-            animate: false,
-            // Disconnected pieces get packed into a tidy grid instead of being flung to the
-            // edges by repulsion, which is what produces the scattered-islands look.
-            packComponents: true,
-            nodeRepulsion: () => 6000,
-            idealEdgeLength: () => 50,
-            edgeElasticity: () => 0.45,
-            gravity: 0.4,
-            nodeSeparation: 60,
-          } as any)
+        ? // Positions come from settleForce right after the instance exists; 'preset' just stops
+          // cytoscape from running any layout of its own first.
+          ({ name: 'preset', animate: false } as any)
         : layout === 'force'
         ? ({
             name: 'cose',
@@ -286,7 +424,10 @@ export default function GraphViewer({ nodes, edges, centerId, layout = 'concentr
 
     cyRef.current = cy
 
+    const stopSettle = layout === 'force' && forceCount > COSE_MAX_NODES ? settleForce(cy) : null
+
     return () => {
+      stopSettle?.()
       cy.destroy()
       cyRef.current = null
     }

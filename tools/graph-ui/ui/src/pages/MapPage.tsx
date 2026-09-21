@@ -203,10 +203,10 @@ export default function MapPage() {
           node to open it in the Explorer
           {nodes.length > COSE_MAX_NODES && (
             // Say it out loud rather than silently swapping algorithms: past the measured cose
-            // ceiling the map uses fcose's fast 'draft' quality, so positions are approximate.
-            // Closeness still means "connected"; labels appear as you zoom in.
-            <> · over {COSE_MAX_NODES.toLocaleString()} nodes, fast approximate force layout
-            (zoom in for labels; node size = number of connections)</>
+            // ceiling the map runs a time-sliced force simulation that keeps settling for a few
+            // seconds. Closeness still means "connected"; labels appear as you zoom in.
+            <> · over {COSE_MAX_NODES.toLocaleString()} nodes, force layout settles over a few
+            seconds (zoom in for labels; node size = number of connections)</>
           )}
         </p>
       )}
