@@ -1,7 +1,10 @@
 import { useRef, useEffect, useCallback, useState } from 'react'
 import cytoscape from 'cytoscape'
+import fcose from 'cytoscape-fcose'
 import type { GraphVizNode, GraphVizEdge } from '../types'
 import { nodeDisplayLabel } from '../lib/label'
+
+cytoscape.use(fcose)
 
 // LayoutMode is kata cycle 57's own real addition: 'concentric' assumes exactly one real center
 // node to ring everything around, which is correct for a neighborhood view and meaningless for a
@@ -9,25 +12,27 @@ import { nodeDisplayLabel } from '../lib/label'
 // Defaults to 'concentric' so every pre-existing caller is unchanged.
 export type LayoutMode = 'concentric' | 'force'
 
-// FORCE_MAX_NODES is where 'force' stops using cose and falls back to a degree-ranked concentric
-// layout. It is a MEASURED line, not a guess (kata cycle 58, cose headless on the real jobs graph):
+// COSE_MAX_NODES is where 'force' stops using cose and switches to fcose. It is a MEASURED line
+// (kata cycle 58, cose headless on the real jobs graph): cose is O(n^2)-ish per iteration, so above
+// ~500 nodes no iteration count rescues it - n=2,601 at numIter=100 blocked for 24s, and the real
+// browser run at numIter=1000 froze the renderer past 180s.
 //
-//   n=  122  numIter 1000 =   0.3s
-//   n=  313  numIter 1000 =   1.4s   numIter 250 =  0.5s
-//   n= 1421  numIter  100 =   6.0s   numIter 250 = 15.0s   numIter 1000 = 40.4s
-//   n= 2601  numIter  100 =  23.9s   numIter 250 = 59.3s
+// The old answer above that line was a degree-ranked concentric layout: fast, but it draws nothing
+// except rings ("halos") - every node's position said only how many edges it had, never who it was
+// connected to, so a 1,500-node map showed no clusters at all. fcose (spatial-grid repulsion plus a
+// spectral initial placement) keeps the force layout's real answer - connected things sit together
+// - at a cost cose can't touch. Measured headless, synthetic clustered graph:
 //
-// cose is O(n^2)-ish per iteration, so above ~500 nodes NO iteration count rescues it - at 2,601
-// nodes even numIter=100 blocks the main thread for 24 seconds, and the real browser run at
-// numIter=1000 froze the renderer past 180 seconds without ever painting. Cutting iterations is not
-// a fix at that size; changing algorithm is. Measured at the same 2,601 nodes: grid 53ms, circle
-// 41ms, concentric 44ms, breadthfirst 398ms. Concentric ranked by DEGREE is the informative one -
-// it puts the real hubs (the keywords and employers everything attaches to) in the middle.
-export const FORCE_MAX_NODES = 500
+//   n= 1528  m=  5000  quality 'draft'   =   0.4s     quality 'default' = 23.4s
+//   n= 6000  m= 20000  quality 'draft'   =   1.6s
+//
+// 'default' is what fcose ships with and it is NOT fast at this size - hence 'draft' explicitly.
+export const COSE_MAX_NODES = 350
 
-// FORCE_FULL_ITER_NODES is the second measured line: below it cose gets its full quality budget,
-// between it and FORCE_MAX_NODES iterations are cut to keep the block under about a second.
-const FORCE_FULL_ITER_NODES = 350
+// DENSE_NODES is where the drawing changes from "a few nodes with labelled arrows" to "a field of
+// nodes": at 350+ nodes with thousands of edges, per-edge labels, arrowheads and bezier curves are
+// pure clutter (and the slowest path cytoscape has), so edges become thin haystack lines.
+const DENSE_NODES = COSE_MAX_NODES
 
 interface Props {
   nodes: GraphVizNode[]
@@ -147,22 +152,27 @@ export default function GraphViewer({ nodes, edges, centerId, layout = 'concentr
     // multi-thousand-node force simulation is where a map view actually becomes unusable.
     //
     // Size-aware as of kata cycle 58: cose is kept only where it was measured to finish, and above
-    // FORCE_MAX_NODES the map degrades to a degree-ranked concentric layout that renders in ~44ms
-    // instead of blocking the tab. Degrading visibly beats freezing silently.
+    // COSE_MAX_NODES the map switches to fcose 'draft', which is still a real force layout (so
+    // clusters show up) but finishes in about a second instead of blocking the tab.
     // Counted off `elements` rather than the prop so this stays self-contained inside the effect.
     const forceCount = elements.filter((e) => !(e.data as any).source).length
+    const dense = layout === 'force' && forceCount > DENSE_NODES
     const layoutOptions =
-      layout === 'force' && forceCount > FORCE_MAX_NODES
+      layout === 'force' && forceCount > COSE_MAX_NODES
         ? ({
-            name: 'concentric',
-            // Real hubs to the middle: cytoscape places the LARGEST concentric value at the center,
-            // and degree is the only ranking available to a view that knows nothing about the
-            // domain. On the jobs graph this surfaces the keywords and employers that everything
-            // attaches to, which is the question a whole-graph map is being asked.
-            concentric: (node: cytoscape.NodeSingular) => node.degree(false),
-            levelWidth: () => 4,
-            minNodeSpacing: 12,
+            name: 'fcose',
+            // 'draft', never the default - see COSE_MAX_NODES above (0.4s vs 23s at 1,528 nodes).
+            quality: 'draft',
+            randomize: true,
             animate: false,
+            // Disconnected pieces get packed into a tidy grid instead of being flung to the
+            // edges by repulsion, which is what produces the scattered-islands look.
+            packComponents: true,
+            nodeRepulsion: () => 6000,
+            idealEdgeLength: () => 50,
+            edgeElasticity: () => 0.45,
+            gravity: 0.4,
+            nodeSeparation: 60,
           } as any)
         : layout === 'force'
         ? ({
@@ -172,7 +182,7 @@ export default function GraphViewer({ nodes, edges, centerId, layout = 'concentr
             idealEdgeLength: 60,
             nestingFactor: 0.1,
             gravity: 0.25,
-            numIter: forceCount > FORCE_FULL_ITER_NODES ? 250 : 1000,
+            numIter: 1000,
           } as any)
         : ({
             name: 'concentric',
@@ -201,11 +211,16 @@ export default function GraphViewer({ nodes, edges, centerId, layout = 'concentr
             'font-size': '11px',
             'text-valign': 'bottom',
             'text-margin-y': 8,
-            width: 'data(size)',
-            height: 'data(size)',
-            'border-width': 2,
+            // Dense maps size by each node's real degree (known here, unlike the one-hop
+            // neighborhood view) so hubs read as hubs; otherwise the caller-computed size stands.
+            width: dense ? (ele: any) => 6 + Math.min(30, Math.sqrt(ele.degree(false)) * 3) : 'data(size)',
+            height: dense ? (ele: any) => 6 + Math.min(30, Math.sqrt(ele.degree(false)) * 3) : 'data(size)',
+            'border-width': dense ? 1 : 2,
             'border-color': '#1e293b',
-          },
+            // Labels only appear once zoomed in far enough to read them, instead of 1,500 labels
+            // overprinting each other at the default zoom.
+            'min-zoomed-font-size': dense ? 10 : 0,
+          } as any,
         },
         {
           selector: 'node[?isCenter]',
@@ -216,18 +231,26 @@ export default function GraphViewer({ nodes, edges, centerId, layout = 'concentr
         },
         {
           selector: 'edge',
-          style: {
-            width: 2,
-            'line-color': '#475569',
-            'target-arrow-color': '#64748b',
-            'target-arrow-shape': 'triangle',
-            'curve-style': 'bezier',
-            label: 'data(label)',
-            'font-size': '9px',
-            color: '#94a3b8',
-            'text-rotation': 'autorotate',
-            'text-margin-y': -10,
-          } as any,
+          style: dense
+            ? ({
+                width: 1,
+                'line-color': '#64748b',
+                opacity: 0.25,
+                'curve-style': 'haystack',
+                'haystack-radius': 0,
+              } as any)
+            : ({
+                width: 2,
+                'line-color': '#475569',
+                'target-arrow-color': '#64748b',
+                'target-arrow-shape': 'triangle',
+                'curve-style': 'bezier',
+                label: 'data(label)',
+                'font-size': '9px',
+                color: '#94a3b8',
+                'text-rotation': 'autorotate',
+                'text-margin-y': -10,
+              } as any),
         },
         {
           selector: 'node:selected',
