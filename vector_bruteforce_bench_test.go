@@ -51,7 +51,7 @@ func bruteForceCosineTopK(store *Store, query []float32, k int) ([]uint64, error
 	h := &scoredMinHeap{}
 	err := store.Scan(vecPrefix, func(key, value []byte) bool {
 		id := binary.BigEndian.Uint64(key[1:])
-		score := cosineSimilarity(query, decodeVector(value))
+		score := mustCosine(query, decodeVector(value))
 		if h.Len() < k {
 			heap.Push(h, scoredID{id, score})
 		} else if score > (*h)[0].score {
@@ -111,7 +111,7 @@ func TestBruteForceCosineTopK_MatchesNaiveFullSort(t *testing.T) {
 	}
 	all := make([]scored, n)
 	for i, v := range vecs {
-		all[i] = scored{uint64(i), cosineSimilarity(query, v)}
+		all[i] = scored{uint64(i), mustCosine(query, v)}
 	}
 	for i := 0; i < len(all); i++ {
 		for j := i + 1; j < len(all); j++ {
