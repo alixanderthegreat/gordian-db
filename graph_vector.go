@@ -147,12 +147,17 @@ type ScoredNode struct {
 // vectorTopKScan is VectorTopK/FilteredVectorTopK's shared heap-scan core: scan prefix (values
 // already carrying the vector - no per-candidate Get), score by cosine similarity against query,
 // keep the top k via an O(n log k) min-heap, resolve to full ScoredNodes in descending-score
-// order.
+// order. A stored vector whose length isn't the query's fails the search, naming its node.
 func (g *Graph) vectorTopKScan(prefix []byte, query []float32, k int) ([]ScoredNode, error) {
 	h := &scoredMinHeap{}
+	var scoreErr error
 	err := g.store.Scan(prefix, func(key, value []byte) bool {
 		id := binary.BigEndian.Uint64(key[len(key)-8:])
-		score := cosineSimilarity(query, decodeVector(value))
+		score, err := cosineSimilarity(query, decodeVector(value))
+		if err != nil {
+			scoreErr = fmt.Errorf("score node %d against the query: %w", id, err)
+			return false
+		}
 		if h.Len() < k {
 			heap.Push(h, scoredID{id, score})
 		} else if score > (*h)[0].score {
@@ -163,6 +168,9 @@ func (g *Graph) vectorTopKScan(prefix []byte, query []float32, k int) ([]ScoredN
 	})
 	if err != nil {
 		return nil, err
+	}
+	if scoreErr != nil {
+		return nil, scoreErr
 	}
 
 	ordered := make([]scoredID, h.Len())

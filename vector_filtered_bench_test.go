@@ -56,7 +56,7 @@ func filteredCosineTopK(g *Graph, store *Store, room, sender string, query []flo
 		if !ok {
 			continue
 		}
-		scoredNodes = append(scoredNodes, scored{n.ID, cosineSimilarity(query, decodeVector(v))})
+		scoredNodes = append(scoredNodes, scored{n.ID, mustCosine(query, decodeVector(v))})
 	}
 	// A plain sort is fine here (not scoredMinHeap's O(n log k) trick) - n is already the
 	// room+sender-narrowed subset, not the whole corpus, and this cycle's own point is that n
@@ -111,7 +111,7 @@ func filteredCosineTopKFast(store *Store, room, sender string, query []float32, 
 	h := &scoredMinHeap{}
 	err := store.Scan(prefix, func(key, value []byte) bool {
 		id := binary.BigEndian.Uint64(key[len(key)-8:])
-		score := cosineSimilarity(query, decodeVector(value))
+		score := mustCosine(query, decodeVector(value))
 		if h.Len() < k {
 			heap.Push(h, scoredID{id, score})
 		} else if score > (*h)[0].score {

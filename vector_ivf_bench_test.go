@@ -208,7 +208,7 @@ func ivfCosineTopK(store *Store, idx *ivfIndex, query []float32, k int) ([]uint6
 	}
 	cs := make([]centroidScore, len(idx.centroids))
 	for i, c := range idx.centroids {
-		cs[i] = centroidScore{i, cosineSimilarity(query, c)}
+		cs[i] = centroidScore{i, mustCosine(query, c)}
 	}
 	for i := 0; i < len(cs); i++ {
 		for j := i + 1; j < len(cs); j++ {
@@ -227,7 +227,7 @@ func ivfCosineTopK(store *Store, idx *ivfIndex, query []float32, k int) ([]uint6
 		clusterID := uint32(cs[p].id)
 		err := store.Scan(ivfClusterPrefix(clusterID), func(key, value []byte) bool {
 			id := binary.BigEndian.Uint64(key[5:])
-			score := cosineSimilarity(query, decodeVector(value))
+			score := mustCosine(query, decodeVector(value))
 			if h.Len() < k {
 				heap.Push(h, scoredID{id, score})
 			} else if score > (*h)[0].score {

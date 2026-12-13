@@ -11,6 +11,7 @@ package gordian
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 )
 
@@ -36,8 +37,13 @@ func decodeVector(b []byte) []float32 {
 
 // cosineSimilarity is the same metric DuckDB's real array_cosine_similarity computes (confirmed
 // against simple-bot/src/journal.go's own queries) - dot product over the product of norms, not
-// assuming pre-normalized input.
-func cosineSimilarity(a, b []float32) float64 {
+// assuming pre-normalized input. Vectors of different lengths (an index written by another
+// embedding model, say) are an error: there is no score between them, and one taken over the
+// shorter length would look like any other.
+func cosineSimilarity(a, b []float32) (float64, error) {
+	if len(a) != len(b) {
+		return 0, fmt.Errorf("vector length mismatch: %d and %d", len(a), len(b))
+	}
 	var dot, normA, normB float64
 	for i := range a {
 		da, db := float64(a[i]), float64(b[i])
@@ -46,9 +52,9 @@ func cosineSimilarity(a, b []float32) float64 {
 		normB += db * db
 	}
 	if normA == 0 || normB == 0 {
-		return 0
+		return 0, nil
 	}
-	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
+	return dot / (math.Sqrt(normA) * math.Sqrt(normB)), nil
 }
 
 // scoredID pairs a vector's id with its similarity to the query - the unit scoredMinHeap orders.

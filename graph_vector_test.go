@@ -180,7 +180,7 @@ func TestVectorTopK_ReturnsCorrectScores(t *testing.T) {
 		t.Fatalf("len(got) = %d, want 5", len(got))
 	}
 	for i, sn := range got {
-		want := cosineSimilarity(query, vecs[int(sn.Props["i"].(float64))])
+		want := mustCosine(query, vecs[int(sn.Props["i"].(float64))])
 		if sn.Score != want {
 			t.Fatalf("got[%d].Score = %v, want %v (independently computed)", i, sn.Score, want)
 		}
@@ -224,7 +224,7 @@ func TestVectorTopK_MatchesNaiveFullSort(t *testing.T) {
 	}
 	all := make([]scored, n)
 	for i, v := range vecs {
-		all[i] = scored{ids[i], cosineSimilarity(query, v)}
+		all[i] = scored{ids[i], mustCosine(query, v)}
 	}
 	for i := 0; i < len(all); i++ {
 		for j := i + 1; j < len(all); j++ {
@@ -326,7 +326,7 @@ func TestFilteredVectorTopK_MatchesNaiveFullSort(t *testing.T) {
 	}
 	all := make([]scored, n)
 	for i, v := range vecs {
-		all[i] = scored{ids[i], cosineSimilarity(query, v)}
+		all[i] = scored{ids[i], mustCosine(query, v)}
 	}
 	for i := 0; i < len(all); i++ {
 		for j := i + 1; j < len(all); j++ {
